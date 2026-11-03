@@ -10,6 +10,7 @@ import process from "node:process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DEFAULT_CLIENT_PATH, generateClient } from "./generate.js";
 import { loadAndCompileAccess } from "./access.js";
+import { AgentSession, agentLogin, agentRuntime, assertAgentDestination, forgetAgentProfile } from "./agent.js";
 
 type LoomupPackageConfig = {
   url?: string;
@@ -62,14 +63,14 @@ type DataListResponse = {
 };
 
 type DataAccess = {
-  kind: "manager" | "project_key";
+  kind: "manager" | "project_key" | "agent";
   token: string;
 };
 
 type DataResourceInfo = {
   name: string;
-  fields: number;
-  source: "managed" | "discovered";
+  fields: number | null;
+  source: "managed" | "discovered" | "grant";
 };
 
 type ProjectOperation = {
@@ -181,6 +182,10 @@ type RunOptions = {
   platformUrl?: string;
   /** Test-only credential isolation. */
   credentialPath?: string;
+  /** Test-only isolation for named agent profiles. */
+  agentDirectory?: string;
+  /** Test-only claim polling delay injection. */
+  agentWait?: (milliseconds: number) => Promise<void>;
   /** Test-only interactive-mode override. */
   interactive?: boolean;
   /** Test-only login prompt injection. */
@@ -219,7 +224,7 @@ function option(args: string[], name: string): string | undefined {
   return args.find((arg) => arg.startsWith(prefix))?.slice(prefix.length);
 }
 
-function options(args: string[], name: string): string[] {
+function optionValues(args: string[], name: string): string[] {
   const values: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]!;
@@ -458,7 +463,7 @@ async function resolveProject(args: string[], cwd: string): Promise<ResolvedProj
   const packagePath = await findPackageJson(cwd);
   const packageDocument = packagePath ? await readPackage(packagePath) : undefined;
   const config = packageDocument?.loomup ?? {};
-  const urlValue = option(args, "--url") ?? process.env.LOOMUP_URL ?? config.url;
+  const urlValue = option(args, "--url") ?? process.env.LOOMUP_URL ?? config.url ?? agentRuntime.getStore()?.platform;
   const parsedUrl = urlValue ? parseLoomupUrl(urlValue) : undefined;
   const project =
     option(args, "--project") ??
@@ -488,6 +493,8 @@ async function resolveProject(args: string[], cwd: string): Promise<ResolvedProj
 async function loomupCredential(
   credentialPath: string,
 ): Promise<{ token: string; projectKey: boolean }> {
+  const agent = agentRuntime.getStore();
+  if (agent) return { token: await agent.token(), projectKey: false };
   const projectKey = process.env.LOOMUP_API_KEY?.trim();
   if (projectKey) return { token: projectKey, projectKey: true };
   const token =
@@ -506,6 +513,11 @@ async function requestJson<T>(
   token: string | undefined,
   init?: RequestInit,
 ): Promise<T> {
+  const agent = agentRuntime.getStore();
+  if (agent) {
+    assertAgentDestination(url, agent.platform);
+    token = await agent.token();
+  }
   const controller = new AbortController();
   const abort = () => controller.abort();
   init?.signal?.addEventListener("abort", abort, { once: true });
@@ -517,6 +529,7 @@ async function requestJson<T>(
     try {
       response = await fetch(url, {
         ...init,
+        ...(agent ? { redirect: "error" as const } : {}),
         signal: controller.signal,
         headers: {
           Accept: "application/json",
@@ -527,13 +540,15 @@ async function requestJson<T>(
       });
       text = await response.text();
     } catch (error) {
-      throw new CliError(`cannot reach Loomup: ${String(error)}`, 1, true);
+      throw new CliError(agent ? "cannot reach Loomup in agent mode; redirects are not permitted" : `cannot reach Loomup: ${String(error)}`, 1, true);
     }
     let body: any = {};
     try { body = text ? JSON.parse(text) : {}; }
     catch { body = { raw: text }; }
     if (!response.ok) {
-      const message = body?.error?.message ?? body?.message ?? text ?? response.statusText;
+      const message = agent
+        ? (response.status === 401 ? "agent access expired or was revoked; owner approval may be required" : "agent request failed")
+        : body?.error?.message ?? body?.message ?? text ?? response.statusText;
       const code = response.status === 400 || response.status === 422 ? 2 : 1;
       throw new CliError(`Loomup ${response.status}: ${String(message)}`, code,
         response.status >= 500 || response.status === 408 || response.status === 429);
@@ -718,6 +733,8 @@ async function migrate(
     ["--plan", "--allow-data-loss", "--json"],
   );
   const project = await resolveProject(args, cwd);
+  const agent = agentRuntime.getStore();
+  if (agent) await agent.project(project.project, project.url);
   const { token } = await loomupCredential(credentialPath);
   let schema: string;
   try {
@@ -762,6 +779,7 @@ async function migrate(
       compiled_access: compiledAccess,
       dry_run: false,
       allow_data_loss: allowDataLoss,
+      ...(agent ? { expected_revision: planned.data.revision } : {}),
     }),
   });
   const applied = isProjectOperation(submitted.data)
@@ -955,12 +973,12 @@ const dataFilterOperators: Record<string, string> = {
 };
 
 function appendDataFilters(params: URLSearchParams, args: string[]): void {
-  for (const raw of options(args, "--where")) {
+  for (const raw of optionValues(args, "--where")) {
     const item = assignment(raw, "--where");
     const value = item.value === "true" ? "1" : item.value === "false" ? "0" : item.value;
     params.set(`where[${item.name}]`, value);
   }
-  for (const raw of options(args, "--filter")) {
+  for (const raw of optionValues(args, "--filter")) {
     const item = assignment(raw, "--filter");
     const separator = item.name.lastIndexOf(".");
     if (separator <= 0 || separator === item.name.length - 1) {
@@ -990,7 +1008,7 @@ async function resolveDataProject(
   const packagePath = await findPackageJson(cwd);
   const packageDocument = packagePath ? await readPackage(packagePath) : undefined;
   const config = packageDocument?.loomup ?? {};
-  const urlValue = option(args, "--url") ?? process.env.LOOMUP_URL ?? config.url;
+  const urlValue = option(args, "--url") ?? process.env.LOOMUP_URL ?? config.url ?? agentRuntime.getStore()?.platform;
   const parsedUrl = urlValue ? parseLoomupUrl(urlValue) : parseLoomupUrl(platformUrl);
   const project =
     option(args, "--project") ??
@@ -1021,6 +1039,12 @@ async function resolveDataAccess(
   credentialPath: string,
   forceProjectKey: boolean,
 ): Promise<DataAccess> {
+  const agent = agentRuntime.getStore();
+  if (agent) {
+    if (forceProjectKey) throw new CliError("--use-project-key cannot be combined with agent mode", 2);
+    await agent.project(project.project, project.url);
+    return { kind: "agent", token: await agent.token() };
+  }
   const legacyToken = process.env.LOOMUP_PLATFORM_TOKEN?.trim();
   const projectKey =
     process.env.LOOMUP_API_KEY?.trim() ||
@@ -1055,7 +1079,7 @@ function dataCollectionUrl(
   access: DataAccess,
   resource: string,
 ): string {
-  if (access.kind === "project_key") {
+  if (access.kind === "project_key" || access.kind === "agent") {
     return `${projectGatewayUrl(project)}/api/${encodeURIComponent(resource)}`;
   }
   return `${project.url}/platform/api/projects/${encodeURIComponent(project.project)}/studio/resources/${encodeURIComponent(resource)}/records`;
@@ -1144,7 +1168,7 @@ async function fetchAllData(
   let truncated = Boolean(first.meta.truncated);
   while (true) {
     let nextParams: URLSearchParams | undefined;
-    if (access.kind === "project_key" && current.meta.next_cursor) {
+    if ((access.kind === "project_key" || access.kind === "agent") && current.meta.next_cursor) {
       nextParams = new URLSearchParams({ cursor: current.meta.next_cursor });
     } else if (access.kind === "manager") {
       const nextOffset = current.meta.offset + current.data.length;
@@ -1207,7 +1231,7 @@ async function listProjectData(
   if (cursor) params.set("cursor", cursor);
   else {
     appendDataFilters(params, commandArgs);
-    const selected = options(commandArgs, "--select").flatMap((value) => value.split(","));
+    const selected = optionValues(commandArgs, "--select").flatMap((value) => value.split(","));
     if (selected.length) params.set("select", selected.join(","));
     const sort = option(commandArgs, "--sort");
     if (sort) params.set("sort", sort);
@@ -1297,6 +1321,14 @@ async function discoverProjectResources(
   project: ResolvedProject,
   access: DataAccess,
 ): Promise<DataResourceInfo[]> {
+  const agent = agentRuntime.getStore();
+  if (access.kind === "agent" && agent) {
+    const approved = await agent.project(project.project, project.url);
+    return approved.scopes.flatMap((scope) => {
+      const match = /^resource:([^:]+):read$/.exec(scope);
+      return match ? [{ name: match[1]!, fields: null, source: "grant" as const }] : [];
+    }).sort((left, right) => left.name.localeCompare(right.name));
+  }
   if (access.kind !== "manager") {
     throw new CliError(
       "resource discovery requires `loomup auth login`; project keys can still use data list, count, and get",
@@ -1674,7 +1706,7 @@ async function createProjectKey(
   );
   const project = await resolveHostedProjectId(args, cwd, platformUrl);
   const name = requiredOption(args, "--name");
-  const scopes = options(args, "--scope").map((scope) => scope.trim()).filter(Boolean);
+  const scopes = optionValues(args, "--scope").map((scope) => scope.trim()).filter(Boolean);
   if (!scopes.length) throw new CliError("at least one --scope is required", 2);
   const token = await platformCredential(credentialPath);
   const response = await requestJson<ApiEnvelope<ProjectApiKey & { key: string }>>(
@@ -1874,7 +1906,7 @@ async function setAndroidAppIntegrity(
   );
   const project = await resolveHostedProjectId(args, cwd, platformUrl);
   const appId = appIntegrityAppId(args);
-  const certificates = options(args, "--certificate-sha256").map(normalizeCertificate);
+  const certificates = optionValues(args, "--certificate-sha256").map(normalizeCertificate);
   if (!certificates.length) throw new CliError("at least one --certificate-sha256 is required", 2);
   const token = await sessionCredential(credentialPath);
   const response = await requestJson<ApiEnvelope<{ policy: AppIntegrityPolicy }>>(
@@ -2115,6 +2147,10 @@ async function deleteProviderCredential(
 
 function usage(io: CliIO): void {
   io.stdout(`Usage:
+  loomup agent login --profile <name> --email <hint> --scope <scope>... [--project <id>]...
+  loomup agent status --profile <name> [--json]
+  loomup agent logout --profile <name>
+  loomup agent forget --profile <name>
   loomup auth login
   loomup auth status
   loomup auth logout
@@ -2148,10 +2184,11 @@ function usage(io: CliIO): void {
   loomup migrate [--plan] [--allow-data-loss] [--json] [--schema <path>] [--access <path>]
   loomup link --url <project-url> --project <project-id> [--schema <path>] [--access <path>] [--output <path>]
 
-Platform authentication and provisioning always use ${PLATFORM_URL}.`);
+Platform authentication and provisioning always use ${PLATFORM_URL}.
+Select agent credentials for data and migrate commands with --agent <profile> or LOOMUP_AGENT_PROFILE.`);
 }
 
-export async function runCli(
+async function runCliCommands(
   args = process.argv.slice(2),
   options: RunOptions = {},
 ): Promise<number> {
@@ -2236,6 +2273,62 @@ export async function runCli(
     const cliError = error instanceof CliError ? error : new CliError(String(error));
     io.stderr(cliError.message);
     return cliError.exitCode;
+  }
+}
+
+export async function runCli(args = process.argv.slice(2), options: RunOptions = {}): Promise<number> {
+  const io = options.io ?? defaultIO;
+  const platform = options.platformUrl ?? PLATFORM_URL;
+  const directory = options.agentDirectory ?? join(homedir(), ".loomup", "agents");
+  try {
+    const explicitProfile = option(args, "--agent");
+    const selected = explicitProfile ?? process.env.LOOMUP_AGENT_PROFILE;
+    if (selected !== undefined && !selected.trim()) {
+      throw new CliError("agent profile cannot be empty; human credentials will not be used", 2);
+    }
+    const cleaned: string[] = [];
+    let seenAgent = false;
+    for (let index = 0; index < args.length; index++) {
+      if (args[index] === "--agent" || args[index]!.startsWith("--agent=")) {
+        if (seenAgent) throw new CliError("--agent may only be supplied once", 2);
+        seenAgent = true;
+        if (args[index] === "--agent") index++;
+      } else cleaned.push(args[index]!);
+    }
+    if (cleaned[0] === "agent") {
+      if (seenAgent) throw new CliError("use --profile for agent authentication commands", 2);
+      const command = cleaned[1];
+      const commandArgs = cleaned.slice(2);
+      validateOptions(commandArgs, command === "login" ? ["--profile", "--email", "--scope", "--project"] : ["--profile"], command === "status" ? ["--json"] : []);
+      const name = option(commandArgs, "--profile");
+      if (!name) throw new CliError("--profile is required", 2);
+      if (command === "login") {
+        await agentLogin({ platform, directory, name, email: option(commandArgs, "--email") ?? "",
+          scopes: optionValues(commandArgs, "--scope"), projects: optionValues(commandArgs, "--project"),
+          io, wait: options.agentWait });
+      } else if (command === "forget") {
+        await forgetAgentProfile(directory, name);
+        io.stdout(`Removed local agent profile ${name}. Remote access was not revoked; revoke it in the workspace Agents page if it is still active.`);
+      } else if (command === "status" || command === "logout") {
+        const session = await AgentSession.load(platform, directory, name);
+        if (command === "logout") { await session.disconnect(); io.stdout(`Agent profile ${name} disconnected.`); }
+        else {
+          const context = await session.context();
+          if (flag(commandArgs, "--json")) io.stdout(JSON.stringify(context, null, 2));
+          else io.stdout(`Agent ${name}: workspace ${context.workspace_id}; ${context.projects.length} approved project(s); expires ${context.expires_at}.`);
+        }
+      } else throw new CliError("unknown agent command; use login, status, logout, or forget", 2);
+      return 0;
+    }
+    if (!selected) return await runCliCommands(cleaned, options);
+    if (cleaned[0] !== "data" && cleaned[0] !== "migrate") {
+      throw new CliError("agent mode supports data and migrate commands only", 2);
+    }
+    const session = await AgentSession.load(platform, directory, selected.trim());
+    return await agentRuntime.run(session, () => runCliCommands(cleaned, options));
+  } catch (error) {
+    io.stderr(error instanceof Error ? error.message : "agent command failed");
+    return error instanceof CliError ? error.exitCode : 1;
   }
 }
 

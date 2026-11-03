@@ -423,3 +423,57 @@ in migration input and does not expose internal accounting tables in generated
 clients. Apply the backend quota implementation before migrating a declaration;
 review the migration plan and any ambiguous-object backfill errors first. See
 https://tryloomup.com/docs/storage for policy fields and rollout behavior.
+
+## External agent profiles
+
+An external agent can request access to existing hosted projects without using a
+human session or project API key:
+
+```bash
+npx loomup agent login --profile helper --email owner@example.com \
+  --scope resource:issues:read --scope schema:plan --project <project-id>
+npx loomup agent status --profile helper --json
+npx loomup data list issues --agent helper --json
+npx loomup migrate --agent helper --plan
+npx loomup agent logout --profile helper
+```
+
+Login displays a verification link and code. A signed-in workspace owner enters
+the code on Loomup, selects projects, and reviews the requested permissions.
+The email is a login hint, not proof of ownership. Login keeps pending claim
+secrets in memory; if interrupted or expired, start another login attempt.
+
+Profiles live separately from human credentials in `~/.loomup/agents/<name>.json`
+with private file permissions. Their service-issued assertion renews 15-minute
+access tokens within a fixed 30-day approval window. Renewal does not extend
+that window. After expiry or revocation, obtain new owner approval. Profile
+names contain only letters, numbers, underscores, and hyphens.
+
+Select a profile explicitly with `--agent <name>` or `LOOMUP_AGENT_PROFILE` for
+existing `data` and `migrate` commands. Agent mode never falls back to a saved
+human login, `LOOMUP_PLATFORM_TOKEN`, `LOOMUP_WORKSPACE_API_KEY`, or
+`LOOMUP_API_KEY`. `--use-project-key` cannot be combined with agent mode.
+Credentials are sent only to the canonical Loomup origin; redirects and foreign
+package/URL overrides are rejected. Grant status never prints credentials.
+
+Resource discovery and summaries include only resources with an approved read
+scope. Discovery comes from the grant, so field counts are unknown (`null`)
+unless obtained separately; it does not read the project's full Studio schema.
+Resource permissions cover all rows in that resource. `schema:apply` includes
+planning and can change the selected project's access policies as well as its
+tables; owners must explicitly approve that broad authority. Migration keeps
+revision checking and the existing `--allow-data-loss` requirement.
+
+Logout disconnects the complete grant before removing local credentials. If
+remote disconnect fails, credentials remain available for retry; an owner can
+also revoke the grant in the workspace Agents page. Existing API keys remain a
+separate authorization mechanism. Use HTTP for agent data writes and storage;
+v1 adds no new write/file CLI commands. See `/auth.md` on tryloomup.com for the
+supported user-claimed registration protocol.
+
+If a profile has expired, was already revoked, or is malformed, use
+`loomup agent forget --profile <name>` before requesting fresh approval with the
+same name. Forget deletes only the local file; it does **not** revoke any remote
+access. For a live grant, prefer logout or revoke it in the console. Empty
+`--agent`/`LOOMUP_AGENT_PROFILE` selectors fail closed and never select a human
+credential.
