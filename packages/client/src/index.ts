@@ -240,7 +240,19 @@ export type SendNotificationResult = {
   accepted: number;
 };
 
-export type ListMeta = {
+/** Version 1 logical row metrics. Null means the count is unknown. */
+export type RowMeteringMeta = {
+  rows_read: number | null;
+  rows_written: number | null;
+  rows_returned: number;
+  metering: { version: 1; attempt_id: string; status: "recorded" | "unrecorded" };
+};
+
+/** Metadata is absent on older servers and when row metering is disabled. */
+export type CrudResponse<TRow> = { data: TRow; meta?: RowMeteringMeta };
+export type CrudOptions = { withMeta?: boolean };
+
+export type ListMeta = Partial<RowMeteringMeta> & {
   limit: number;
   offset: number;
   total: number;
@@ -2461,40 +2473,53 @@ export class TableQuery<
     return { data: res.data, meta: res.meta };
   }
 
-  async get(id: RecordKey): Promise<TRow> {
-    const res = await this.client.request<{ data: TRow }>(
+  get(id: RecordKey, options: { withMeta: true }): Promise<CrudResponse<TRow>>;
+  get(id: RecordKey, options?: { withMeta?: false }): Promise<TRow>;
+  get(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>>;
+  async get(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>> {
+    const res = await this.client.request<CrudResponse<TRow>>(
       "GET",
       recordKeyPath(this.table, id),
     );
-    return res.data;
+    return options?.withMeta ? res : res.data;
   }
 
-  /** Insert uses the generated insert shape when the client is typed with TableInsertMap. */
-  async insert(row: TInsert): Promise<TRow> {
-    const res = await this.client.request<{ data: TRow }>(
+  /** Insert uses the generated insert shape; withMeta retains the response envelope. */
+  insert(row: TInsert, options: { withMeta: true }): Promise<CrudResponse<TRow>>;
+  insert(row: TInsert, options?: { withMeta?: false }): Promise<TRow>;
+  insert(row: TInsert, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>>;
+  async insert(row: TInsert, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>> {
+    const res = await this.client.request<CrudResponse<TRow>>(
       "POST",
       `/api/${encodeURIComponent(this.table)}`,
       row,
     );
-    return res.data;
+    return options?.withMeta ? res : res.data;
   }
 
-  /** Update uses the generated update/patch shape when typed with TableUpdateMap. */
-  async update(id: RecordKey, patch: TUpdate): Promise<TRow> {
-    const res = await this.client.request<{ data: TRow }>(
+  /** Update uses the generated patch shape; withMeta retains the response envelope. */
+  update(id: RecordKey, patch: TUpdate, options: { withMeta: true }): Promise<CrudResponse<TRow>>;
+  update(id: RecordKey, patch: TUpdate, options?: { withMeta?: false }): Promise<TRow>;
+  update(id: RecordKey, patch: TUpdate, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>>;
+  async update(id: RecordKey, patch: TUpdate, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>> {
+    const res = await this.client.request<CrudResponse<TRow>>(
       "PATCH",
       recordKeyPath(this.table, id),
       patch,
     );
-    return res.data;
+    return options?.withMeta ? res : res.data;
   }
 
-  async delete(id: RecordKey): Promise<TRow> {
-    const res = await this.client.request<{ data: TRow }>(
+  /** Delete a row; withMeta retains its usage metadata. */
+  delete(id: RecordKey, options: { withMeta: true }): Promise<CrudResponse<TRow>>;
+  delete(id: RecordKey, options?: { withMeta?: false }): Promise<TRow>;
+  delete(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>>;
+  async delete(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>> {
+    const res = await this.client.request<CrudResponse<TRow>>(
       "DELETE",
       recordKeyPath(this.table, id),
     );
-    return res.data;
+    return options?.withMeta ? res : res.data;
   }
 
   async queryHistory(options: ResourceHistoryQueryOptions<TRow>): Promise<ResourceHistoryQueryResult<TRow>> {
@@ -2611,25 +2636,39 @@ export class Resource<
     return (await this.query.select(options)).data;
   }
 
-  get(id: RecordKey): Promise<TRow> {
-    return this.query.get(id);
+  get(id: RecordKey, options: { withMeta: true }): Promise<CrudResponse<TRow>>;
+  get(id: RecordKey, options?: { withMeta?: false }): Promise<TRow>;
+  get(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>>;
+  get(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>> {
+    return this.query.get(id, options ?? {});
   }
 
-  create(data: TCreate): Promise<TRow> {
-    return this.query.insert(data);
+  create(data: TCreate, options: { withMeta: true }): Promise<CrudResponse<TRow>>;
+  create(data: TCreate, options?: { withMeta?: false }): Promise<TRow>;
+  create(data: TCreate, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>>;
+  create(data: TCreate, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>> {
+    return this.query.insert(data, options ?? {});
   }
 
-  update(id: RecordKey, data: TUpdate): Promise<TRow> {
-    return this.query.update(id, data);
+  update(id: RecordKey, data: TUpdate, options: { withMeta: true }): Promise<CrudResponse<TRow>>;
+  update(id: RecordKey, data: TUpdate, options?: { withMeta?: false }): Promise<TRow>;
+  update(id: RecordKey, data: TUpdate, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>>;
+  update(id: RecordKey, data: TUpdate, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>> {
+    return this.query.update(id, data, options ?? {});
   }
 
-  remove(id: RecordKey): Promise<TRow> {
-    return this.query.delete(id);
+  remove(id: RecordKey, options: { withMeta: true }): Promise<CrudResponse<TRow>>;
+  remove(id: RecordKey, options?: { withMeta?: false }): Promise<TRow>;
+  remove(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>>;
+  remove(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>> {
+    return this.query.delete(id, options ?? {});
   }
 
-  /** Delete a row. `remove` remains as a backwards-compatible alias. */
-  delete(id: RecordKey): Promise<TRow> {
-    return this.query.delete(id);
+  delete(id: RecordKey, options: { withMeta: true }): Promise<CrudResponse<TRow>>;
+  delete(id: RecordKey, options?: { withMeta?: false }): Promise<TRow>;
+  delete(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>>;
+  delete(id: RecordKey, options?: CrudOptions): Promise<TRow | CrudResponse<TRow>> {
+    return this.query.delete(id, options ?? {});
   }
 
   queryHistory(options: ResourceHistoryQueryOptions<TRow>): Promise<ResourceHistoryQueryResult<TRow>> {
@@ -3042,12 +3081,45 @@ export class FileResource {
   }
 }
 
+export interface WorkspaceStorageUsage {
+  accounting_ready: boolean;
+  stored_bytes: number;
+  reserved_bytes: number;
+  limit_bytes: number;
+  project_count: number;
+  project_limit: number | null;
+}
+export interface WorkspaceStoredObject {
+  id: string; name: string; size: number; cleanup_eligible: boolean;
+  state: "active" | "retained" | "deleting";
+}
+export interface WorkspaceStoredObjectPage {
+  objects: WorkspaceStoredObject[]; next_offset: number | null;
+}
+
 /** Bucket-scoped object storage API (Supabase-style `storage.from(bucket)`). */
 export class StorageBucket {
   constructor(
     private readonly client: LoomupClient,
     readonly bucket: string,
   ) {}
+
+  /** Backend credential only. Authenticate the workspace owner in your server. */
+  async workspaceUsage(workspaceId: string): Promise<WorkspaceStorageUsage> {
+    return (await this.client.requestStorage("GET", this.workspaceUrl(workspaceId)) as { data: WorkspaceStorageUsage }).data;
+  }
+  /** Includes retained physical objects; byte accounting is authoritative. */
+  async workspaceObjects(workspaceId: string, offset = 0): Promise<WorkspaceStoredObjectPage> {
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid offset");
+    return (await this.client.requestStorage("GET", `${this.workspaceUrl(workspaceId)}/objects?offset=${offset}`) as { data: WorkspaceStoredObjectPage }).data;
+  }
+  /** Permanently delete an eligible retained object. Backend credential only. */
+  async cleanupWorkspaceObject(workspaceId: string, objectId: string): Promise<void> {
+    await this.client.requestStorage("DELETE", `${this.workspaceUrl(workspaceId)}/objects/${encodeURIComponent(objectId)}`);
+  }
+  private workspaceUrl(workspaceId: string): string {
+    return `/storage/v1/${encodeURIComponent(this.bucket)}/quota/workspace/${encodeURIComponent(workspaceId)}`;
+  }
 
   private objectUrl(path: string): string {
     return `/storage/v1/${encodeURIComponent(this.bucket)}/object/${encodeObjectPath(path)}`;

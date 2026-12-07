@@ -184,6 +184,28 @@ inspect per-device delivery diagnostics.
 
 See the [notification guide](https://tryloomup.com/docs/push) for schema examples,
 permissions, payload limits, fallback behavior, and the complete REST contract.
+## Workspace storage quotas
+
+For a bucket governed by `$quotas`, trusted backend clients can read workspace
+usage and manage retained objects. Authenticate the workspace owner in your
+application before calling these methods; never expose a service key to clients.
+
+```ts
+const files = backend.storage.from("attachments");
+const usage = await files.workspaceUsage(workspaceId);
+const page = await files.workspaceObjects(workspaceId, 0);
+// Only after the owner confirms permanent deletion of an eligible object:
+await files.cleanupWorkspaceObject(workspaceId, objectId);
+```
+
+Usage includes physical retained bytes and resumable reservations. A null
+`project_limit` means unlimited. `cleanup_eligible` is checked again atomically
+by the backend, and deletion failures remain charged until a retry succeeds.
+Direct uploads and record mutations enforce the same quota policy. Handle
+`project_limit_exceeded` and `storage_quota_exceeded` by offering an upgrade or
+cleanup, without retrying the same quota-increasing request automatically.
+See https://tryloomup.com/docs/storage for the schema and HTTP contract.
+
 ## CDN storage downloads
 
 `client.storage.from(bucket).createSignedUrl(path, expiresIn)` automatically
@@ -249,6 +271,28 @@ seconds. Fresh sends are limited to one per minute and five per hour per email
 and message kind; replaying the same idempotency key does not enqueue mail.
 A reused key with different input returns `idempotency_conflict` (409).
 Configure `$email.templates.email_challenge` for the verification message.
+
+### Row usage metadata
+
+Servers with `usage.row_metering_enabled` include versioned logical row usage in
+CRUD response metadata. `from(...).select()` and `resource(...).find()` expose it
+through the existing `meta` object; `resource(...).list()` still returns rows only.
+Single-record methods keep returning the row by default; use `withMeta` for the
+complete envelope:
+
+```ts
+const { data, meta } = await client.from("todos").get("todo-id", { withMeta: true });
+const created = await client.resource("todos").create({ title: "Ship" }, { withMeta: true });
+console.log(meta?.rows_read, created.meta?.rows_written);
+```
+
+`get`, `insert`/`create`, `update`, `delete`, and `remove` support this option.
+Metadata is optional for compatibility with older servers and disabled metering.
+`rows_read` counts logical source-row examinations, including count and policy
+queries. `rows_written` counts committed customer-row changes; `rows_returned`
+counts response records. Unknown counts are `null`. `metering.status` distinguishes
+durable `recorded` evidence from `unrecorded` measurements during an outage.
+This feature does not itself change prices or enforce quotas.
 
 ## Atomic inbox actions
 
